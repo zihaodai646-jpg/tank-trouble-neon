@@ -814,7 +814,7 @@ function boom(x, y, R, src){
     killTank(t, src);
   }
   for(const f of g.factories) if(f.alive && Math.hypot(f.x - x, f.y - y) < R + f.r){
-    dmgFactory(f, 3, src);
+    dmgFactory(f, 4, src);
   }
   for(const tu of g.turrets) if(tu.alive && !tu.invuln && Math.hypot(tu.x - x, tu.y - y) < R + 16){
     dmgTurret(tu, 3, src);
@@ -844,6 +844,8 @@ function killTank(t, src){
 function dmgFactory(f, dmg, src){
   if(!f.alive) return;
   f.hp -= dmg; f.hitFlash = G.t + .15;
+  // 压制打断机制：炮火命中兵工厂会拖慢其产线进度，避免快拆掉时贴脸刷出新敌车！
+  f.timer = Math.min(f.interval, f.timer + 2.2);
   if(f.hp <= 0){
     f.alive = 0;
     G.fx.push({x:f.x, y:f.y, r:52, t:G.t, c:'#f59e0b'});
@@ -1725,17 +1727,22 @@ function nShotSafe(t, a, tgt){
   t.a = oldA;
   const selfR = m.size * .70 + (m.bulletSize || 2.2) + 13;
   const allies = g.ts.filter(o => o !== t && o.alive && o.team === t.team);
-  const maxCheckB = Math.min(g.maxB, bs.length > 2 ? 2 : 4);
+  const maxCheckB = Math.min(g.maxB, bs.length > 2 ? 2 : 3);
   for(const [ba, bx, by] of bs){
     if(push(M, bx, by, m.bulletSize)[4] || push(M, (bx + t.x) / 2, (by + t.y) / 2, m.bulletSize)[4]) return 0;
-    const tr = nTraceFull(M, bx, by, ba, maxCheckB, bs.length > 2 ? 480 : 700, 7);
+    const tr = nTraceFull(M, bx, by, ba, maxCheckB, bs.length > 2 ? 440 : 560, 7);
     const p = tr.pts;
     // 若子弹直接命中敌方兵工厂/炮塔（或目标），撞击瞬间即被吸收销毁，不会穿墙反弹回伤自身！
-    const hitStructFirst = tgt && tgt.isStruct ? nPathHit(tr, tgt.x, tgt.y) : null;
-    const absorbedByStruct = hitStructFirst && hitStructFirst.bounces === 0 && hitStructFirst.d < (tgt.m.size + (m.bulletSize || 2.2) - 1);
+    const hitTgt = tgt ? nPathHit(tr, tgt.x, tgt.y) : null;
+    const absorbedByStruct = tgt && tgt.isStruct && hitTgt && hitTgt.bounces === 0 && hitTgt.d < (tgt.m.size + (m.bulletSize || 2.2) - 1);
     if(!absorbedByStruct && p.length >= 6){
-      const selfD = pd(p.slice(2), t.x, t.y);
-      if(selfD < selfR) return 0;
+      const hSelf = nPathHit({pts:p.slice(2), lens:tr.lens.slice(1)}, t.x, t.y);
+      const directKill = tgt && !tgt.isStruct && hitTgt && hitTgt.bounces === 0 && hitTgt.dist < 260 && hitTgt.d < tgt.m.size * .85;
+      if(directKill){
+        if(hSelf.bounces === 0 && hSelf.dist < 180 && hSelf.d < selfR) return 0;
+      } else if(hSelf.d < selfR && hSelf.dist < 420){
+        return 0;
+      }
     }
     if(!absorbedByStruct && tr.hitBw && tr.total < 155) return 0;
     const checkLen = Math.min(p.length, 8);
@@ -1756,16 +1763,315 @@ function nShotSafe(t, a, tgt){
   return 1;
 }
 
+// 岩浆边缘保护：检查 (x, y) 及其四周偏移 ±pad 处是否触及岩浆格
+function nLavaDanger(g, x, y, pad){
+  const M = g.M, cols = M.cols, rows = M.rows, lava = g.lava;
+  const check = (px, py) => {
+    const c = cl(px / CS | 0, 0, cols - 1), r = cl(py / CS | 0, 0, rows - 1);
+    return lava[r * cols + c];
+  };
+  if(check(x, y)) return 1;
+  if(pad > 0){
+    if(check(x - pad, y) || check(x + pad, y) || check(x, y - pad) || check(x, y + pad)) return 1;
+    const dp = pad * .72;
+    if(check(x - dp, y - dp) || check(x + dp, y - dp) || check(x - dp, y + dp) || check(x + dp, y + dp)) return 1;
+  }
+  return 0;
+}
+
+// 动态地形代价场（每 0.08s 缓存一次，供全图 Neon 共享）
+function nTerrainCosts(g, team){
+  const M = g.M, n = M.cols * M.rows, W = M.cols;
+  if(!g._ntc || g._ntcT == null || g.t - g._ntcT > .08 || g._ntcTeam !== team){
+    const cost = new Float32Array(n).fill(1);
+    const gate = new Uint8Array(n); // 1 = 临时危区（电网/火山喷口/激光），可等周期通过
+    const hasHaz = g.vents.length || g.mines.length || g.lz.length || g.tnt.length
+      || g.turrets.some(tu => tu.alive && tu.team !== team && tu.mode === 'laser')
+      || g.lava.some(Boolean) || g.sand.some(Boolean) || g.ice.some(Boolean);
+    if(!hasHaz && !g._bwx?.length){
+      g._ntc = cost; g._ntg = gate; g._ntcT = g.t; g._ntcTeam = team;
+      return {cost, gate};
+    }
+    for(let id = 0; id < n; id++){
+      if(g.lava[id]){ cost[id] = 1e9; continue; }
+      let c = 1;
+      if(g.ice[id]) c = 1.4;
+      if(g._bwc && g._bwc[id] < 65) c = Math.max(c, 3.5);
+      if(g.sand[id]) c = Math.max(c, 5.5);
+      cost[id] = c;
+    }
+    const markBox = (x, y, rad, val, isGate) => {
+      const c0 = Math.max(0, (x - rad) / CS | 0), c1 = Math.min(W - 1, (x + rad) / CS | 0);
+      const r0 = Math.max(0, (y - rad) / CS | 0), r1 = Math.min(M.rows - 1, (y + rad) / CS | 0);
+      for(let r = r0; r <= r1; r++) for(let c = c0; c <= c1; c++){
+        const id = r * W + c, cx = (c + .5) * CS, cy = (r + .5) * CS;
+        if(Math.hypot(cx - x, cy - y) <= rad && cost[id] < 1e9){
+          if(val > cost[id]) cost[id] = val;
+          if(isGate) gate[id] = 1;
+        }
+      }
+    };
+    for(const k of g.tnt){
+      if(k.fuse) markBox(k.x, k.y, 125, 500, 1);
+      else markBox(k.x, k.y, 88, 10, 0);
+    }
+    for(const l of g.lz){
+      const st = lzs(l, g.t), stSoon = lzs(l, g.t + .45);
+      const cx = (l.x1 + l.x2) / 2, cy = (l.y1 + l.y2) / 2;
+      const id = cl(cy / CS | 0, 0, M.rows - 1) * W + cl(cx / CS | 0, 0, W - 1);
+      if(cost[id] < 1e9){
+        if(st >= 1 || stSoon >= 1){ cost[id] = Math.max(cost[id], 300); gate[id] = 1; }
+        else cost[id] = Math.max(cost[id], 4);
+      }
+    }
+    for(const vn of g.vents){
+      const st = ventState(vn, g.t), stSoon = ventState(vn, g.t + .6);
+      if(st >= 1 || stSoon >= 1) markBox(vn.x, vn.y, vn.r + 24, 360, 1);
+      else markBox(vn.x, vn.y, vn.r + 24, 10, 0);
+    }
+    for(const tu of g.turrets){
+      if(!tu.alive || tu.team === team || tu.mode !== 'laser' || tu.laserState < 1 || !tu.beam) continue;
+      const x1 = tu.x, y1 = tu.y, x2 = tu.beam[0], y2 = tu.beam[1];
+      const c0 = Math.max(0, (Math.min(x1, x2) - 30) / CS | 0), c1 = Math.min(W - 1, (Math.max(x1, x2) + 30) / CS | 0);
+      const r0 = Math.max(0, (Math.min(y1, y2) - 30) / CS | 0), r1 = Math.min(M.rows - 1, (Math.max(y1, y2) + 30) / CS | 0);
+      for(let r = r0; r <= r1; r++) for(let c = c0; c <= c1; c++){
+        const id = r * W + c, cx = (c + .5) * CS, cy = (r + .5) * CS;
+        if(dseg(cx, cy, x1, y1, x2, y2) < 34 && cost[id] < 1e9){
+          cost[id] = Math.max(cost[id], 400); gate[id] = 1;
+        }
+      }
+    }
+    for(const mn of g.mines){
+      if(!mn.d && g.t >= mn.arm - .5) markBox(mn.x, mn.y, 34, 750, 0);
+    }
+    g._ntc = cost; g._ntg = gate; g._ntcT = g.t; g._ntcTeam = team;
+  }
+  return {cost:g._ntc, gate:g._ntg};
+}
+
+// 单点瞬时危区判定（用于冰面提前刹车防滑入）
+function nSpotHazard(g, team, x, y, pad){
+  if(nLavaDanger(g, x, y, pad)) return 1;
+  for(const mn of g.mines) if(!mn.d && g.t >= mn.arm - .3 && Math.hypot(x - mn.x, y - mn.y) < pad + 14) return 1;
+  for(const l of g.lz) if(lzs(l, g.t) >= 1 && dseg(x, y, l.x1, l.y1, l.x2, l.y2) < pad + 10) return 1;
+  for(const vn of g.vents) if((ventState(vn, g.t) >= 1 || ventState(vn, g.t + .45) === 2) && Math.hypot(x - vn.x, y - vn.y) < vn.r + pad + 10) return 1;
+  for(const tu of g.turrets) if(tu.alive && tu.team !== team && tu.mode === 'laser' && tu.laserState >= 1 && tu.beam && dseg(x, y, tu.x, tu.y, tu.beam[0], tu.beam[1]) < pad + 10) return 1;
+  for(const k of g.tnt) if(k.fuse && Math.hypot(x - k.x, y - k.y) < 110) return 1;
+  return 0;
+}
+
+// 加权 Dijkstra 地形绕行路由器（含安全传送门评估与危区门控等待）
+function nRoute(t, gc, gr, tx, ty){
+  const g = G, M = g.M, W = M.cols, H = M.rows, n = W * H;
+  const sc = cl(t.x / CS | 0, 0, W - 1), sr = cl(t.y / CS | 0, 0, H - 1);
+  const startId = sr * W + sc;
+  const goalId = cl(gr, 0, H - 1) * W + cl(gc, 0, W - 1);
+  if(startId === goalId) return {x:tx, y:ty, cell:[gc, gr], nextCost:1, gateWait:false};
+
+  if(g.t < (t.nrT || 0) && t.nr && t.nrGoal === goalId && t.nrStart === startId){
+    return t.nr;
+  }
+
+  const {cost, gate} = nTerrainCosts(g, t.team);
+  const shieldOk = t.sh > 1.2;
+  const dist = new Float32Array(n).fill(1e12);
+  const prev = new Int32Array(n).fill(-1);
+  const used = new Uint8Array(n);
+  // 简易二叉小顶堆，保证大地图依然高效
+  const heap = [[0, startId]];
+  dist[startId] = 0; prev[startId] = startId;
+  const hPush = (d, id) => {
+    let i = heap.length; heap.push([d, id]);
+    while(i > 0){ const p = (i - 1) >> 1; if(heap[p][0] <= heap[i][0]) break; const tmp = heap[p]; heap[p] = heap[i]; heap[i] = tmp; i = p; }
+  };
+  const hPop = () => {
+    const top = heap[0], last = heap.pop();
+    if(heap.length){
+      heap[0] = last; let i = 0;
+      for(;;){
+        let l = i * 2 + 1, r = l + 1, s = i;
+        if(l < heap.length && heap[l][0] < heap[s][0]) s = l;
+        if(r < heap.length && heap[r][0] < heap[s][0]) s = r;
+        if(s === i) break;
+        const tmp = heap[s]; heap[s] = heap[i]; heap[i] = tmp; i = s;
+      }
+    }
+    return top;
+  };
+
+  // 安全传送门邻接缓存
+  const portOut = {};
+  if(g.ports.length && (t.pcd || 0) <= g.t){
+    const en = g.ts.filter(o => o !== t && o.alive && o.team !== t.team);
+    for(const p of g.ports){
+      const q = g.ports[p.to];
+      const pi = cl(p.y / CS | 0, 0, H - 1) * W + cl(p.x / CS | 0, 0, W - 1);
+      const qi = cl(q.y / CS | 0, 0, H - 1) * W + cl(q.x / CS | 0, 0, W - 1);
+      if(g.lava[pi] || g.lava[qi] || cost[pi] >= 250 || cost[qi] >= 250) continue;
+      if(en.some(e => (Math.hypot(e.x - p.x, e.y - p.y) < 460 && cLosP(e.x, e.y, p.x, p.y, t.m.size)) || (Math.hypot(e.x - q.x, e.y - q.y) < 460 && cLosP(e.x, e.y, q.x, q.y, t.m.size)))) continue;
+      (portOut[pi] = portOut[pi] || []).push(qi);
+    }
+  }
+
+  let iter = 0;
+  const maxIter = Math.min(n, 700);
+  while(heap.length && iter++ < maxIter){
+    const [du, u] = hPop();
+    if(used[u]) continue;
+    used[u] = 1;
+    if(u === goalId) break;
+    const uc = u % W, ur = u / W | 0;
+    const nbList = nbs(M, uc, ur);
+    if(portOut[u]) for(const qid of portOut[u]) nbList.push(qid);
+    for(const v of nbList){
+      if(used[v] || g.lava[v]) continue;
+      let w = cost[v];
+      if(shieldOk && w < 1e9 && w > 12) w = Math.min(w, 8);
+      if(v === goalId && w >= 250 && !gate[v]) w = 50;
+      const nd = du + w;
+      if(nd < dist[v]){ dist[v] = nd; prev[v] = u; hPush(nd, v); }
+    }
+  }
+
+  if(prev[goalId] < 0){
+    const fallback = bfs(M, sc, sr, gc, gr, 1) || bfs(M, sc, sr, gc, gr);
+    const res = fallback ? {x:(fallback[0] + .5) * CS, y:(fallback[1] + .5) * CS, cell:fallback, nextCost:cost[fallback[1] * W + fallback[0]], gateWait:false}
+      : {x:tx, y:ty, cell:[gc, gr], nextCost:1, gateWait:false};
+    t.nr = res; t.nrT = g.t + .18; t.nrGoal = goalId; t.nrStart = startId;
+    return res;
+  }
+
+  const chain = [];
+  let cur = goalId;
+  while(cur !== startId && prev[cur] !== cur && prev[cur] >= 0){
+    chain.push(cur);
+    cur = prev[cur];
+  }
+  chain.reverse();
+  const step1 = chain[0] != null ? chain[0] : goalId;
+  const nc = step1 % W, nr = step1 / W | 0;
+  // 若从当前格经传送门跃迁到远处格，引导点必须设为当前格内的传送门中心，绝不隔墙朝对岸撞墙！
+  if(Math.abs(nc - sc) + Math.abs(nr - sr) > 1){
+    const ep = g.ports.find(p => cl(p.y / CS | 0, 0, H - 1) * W + cl(p.x / CS | 0, 0, W - 1) === startId);
+    if(ep){
+      const res = {x:ep.x, y:ep.y, cell:[sc, sr], nextCost:1, gateWait:false};
+      t.nr = res; t.nrT = g.t + .12; t.nrGoal = goalId; t.nrStart = startId;
+      return res;
+    }
+  }
+  const nextCost = cost[step1];
+  const distNext = Math.hypot((nc + .5) * CS - t.x, (nr + .5) * CS - t.y);
+  // 只有贴近临时危险门边界时才停步等待周期通过（避免远距离无谓停滞）
+  const gateWait = !shieldOk && nextCost >= 250 && gate[step1] === 1 && step1 !== goalId && distNext < CS * 1.45;
+  let lookId = step1;
+  if(!gateWait){
+    const dc = nc - sc, dr = nr - sr;
+    let pc = nc, pr = nr;
+    for(let i = 1; i < Math.min(3, chain.length); i++){
+      const cid = chain[i], cc_ = cid % W, cr_ = cid / W | 0;
+      if(cc_ - pc !== dc || cr_ - pr !== dr) break;
+      if(cost[cid] > 1.5 || gate[cid] || g.lava[cid]) break;
+      lookId = cid; pc = cc_; pr = cr_;
+    }
+  }
+  const lc = lookId % W, lr = lookId / W | 0;
+  const res = {x:(lc + .5) * CS, y:(lr + .5) * CS, cell:[nc, nr], nextCost, gateWait};
+  t.nr = res; t.nrT = g.t + (gateWait ? .08 : .15); t.nrGoal = goalId; t.nrStart = startId;
+  return res;
+}
+
+// 冰面漂移感知 + 前进式门洞居中过弯 + 危区刹车 + 连续移动防卡脱困
+function nMoveTo(t, route, dt, spd = 1){
+  const g = G, M = g.M, m = t.m;
+  const tx = route.x, ty = route.y;
+
+  // 若刚才在瞄准/躲弹/等待，而非连续移动，重置卡死计时器，绝不误触发倒车脱困！
+  const wasContinuous = t._nLastMoveT != null && (g.t - t._nLastMoveT) <= .15;
+  t._nLastMoveT = g.t;
+  if(!wasContinuous){
+    t._nSt = g.t; t._nSx = t.x; t._nSy = t.y; t.unjamT = 0;
+  }
+
+  // 若正等待临时危区（电网/火山喷口/激光）消退，停在安全距离内并重置卡死计时
+  if(route.gateWait){
+    t._nSt = g.t; t._nSx = t.x; t._nSy = t.y;
+    const sc = cl(t.x / CS | 0, 0, M.cols - 1), sr = cl(t.y / CS | 0, 0, M.rows - 1);
+    const cx = (sc + .5) * CS, cy = (sr + .5) * CS;
+    if(Math.hypot(cx - t.x, cy - t.y) > 10) nSteer(t, cx, cy, dt, .45);
+    else drive(t, dt, 0, 0);
+    return;
+  }
+
+  // 连续卡死检测与主动脱困（仅在连续行驶 0.85s 实际位移 < 7px 时触发）
+  if(t.unjamT > 0){
+    t.unjamT -= dt;
+    const sc = cl(t.x / CS | 0, 0, M.cols - 1), sr = cl(t.y / CS | 0, 0, M.rows - 1);
+    const cx = (sc + .5) * CS, cy = (sr + .5) * CS;
+    const df = wr(Math.atan2(cy - t.y, cx - t.x) - t.a);
+    drive(t, dt, Math.abs(df) > 1.7 ? -.9 : .85, cl(df * 6, -1, 1));
+    return;
+  }
+  if(t._nSt == null){ t._nSt = g.t; t._nSx = t.x; t._nSy = t.y; }
+  else if(g.t - t._nSt >= .85){
+    if(Math.hypot(t.x - t._nSx, t.y - t._nSy) < 7 && spd > .3){
+      t.unjamT = .36;
+      t.nrT = 0; t.nm = 0; t.mgt = 0; t.mg = null;
+    }
+    t._nSt = g.t; t._nSx = t.x; t._nSy = t.y;
+  }
+
+  // 门洞唇边防刮墙检测（仅当直线穿过门洞会蹭墙时才回正，杜绝来回震荡）
+  let wx = tx, wy = ty;
+  if(route.cell){
+    const sc = cl(t.x / CS | 0, 0, M.cols - 1), sr = cl(t.y / CS | 0, 0, M.rows - 1);
+    const [nc, nr] = route.cell;
+    if(Math.abs(nc - sc) + Math.abs(nr - sr) === 1){
+      const cx = (sc + .5) * CS, cy = (sr + .5) * CS;
+      const dxm = (sc + nc + 1) * .5 * CS, dym = (sr + nr + 1) * .5 * CS;
+      const wallClip = nc !== sc
+        ? push(M, dxm, t.y, m.size * .68)[4]
+        : push(M, t.x, dym, m.size * .68)[4];
+      if(wallClip){
+        const nearLip = nc !== sc
+          ? Math.abs(t.x - dxm) < m.size * .95
+          : Math.abs(t.y - dym) < m.size * .95;
+        if(nearLip){
+          wx = cx; wy = cy;
+        } else {
+          wx = dxm + (nc - sc) * 8;
+          wy = dym + (nr - sr) * 8;
+        }
+      }
+    }
+  }
+
+  // 冰面防侧滑冲入危区：仅当高速滑行且即将冲进危区时反向刹车（低速不冻结）
+  if(t.onIce && t.sh <= .2){
+    const vSp = Math.hypot(t.vx || 0, t.vy || 0);
+    if(vSp > 26){
+      const fx = t.x + (t.vx || 0) * .24, fy = t.y + (t.vy || 0) * .24;
+      if(!nSpotHazard(g, t.team, t.x, t.y, m.size * .52) && nSpotHazard(g, t.team, fx, fy, m.size * .62)){
+        const opp = Math.atan2(-(t.vy || 0), -(t.vx || 0));
+        const df = wr(opp - t.a);
+        drive(t, dt, Math.abs(df) < 1.2 ? .95 : -1, cl(df * 6, -1, 1));
+        return;
+      }
+    }
+  }
+
+  nSteer(t, wx, wy, dt, spd);
+}
+
 // 冰面漂移感知精准转向驾驶
 function nSteer(t, tx, ty, dt, spd = 1){
   let gx = tx - t.x, gy = ty - t.y;
   if(t.onIce){
     // 抵消横向侧滑速度分量，实现冰面精准入弯
-    gx -= (t.vx || 0) * .42;
-    gy -= (t.vy || 0) * .42;
+    gx -= (t.vx || 0) * .48;
+    gy -= (t.vy || 0) * .48;
   }
   const df = wr(Math.atan2(gy, gx) - t.a);
-  const thr = Math.abs(df) < (t.onIce ? .65 : .85) ? spd : (t.onIce && Math.hypot(t.vx || 0, t.vy || 0) > 75 && Math.abs(df) > 1.8 ? -.6 : 0);
+  const thr = Math.abs(df) < (t.onIce ? .62 : .85) ? spd : (t.onIce && Math.hypot(t.vx || 0, t.vy || 0) > 65 && Math.abs(df) > 1.7 ? -.7 : 0);
   drive(t, dt, thr, cl(df * 5.5, -1, 1));
 }
 
@@ -1800,32 +2106,34 @@ function nSolve(t, tg, bd, see){
 
   // 2. 高阶跳弹提前量求解（支持最多 5 跳，粗扫72角 + 精扫，高速缓存）
   if(g.maxB >= 1 && g.t >= (t.nSn || 0)){
-    t.nSn = g.t + .15;
+    t.nSn = g.t + .11;
     const mb = Math.min(g.maxB, 5);
     const maxRange = Math.min(1080, m.bSpeed * 3.5);
     const cand = [];
     for(let k = 0; k < 72; k++){
       const a = k * Math.PI / 36;
-      const tr = nTraceFull(M, t.x, t.y, a, mb, maxRange, 10);
+      const tr = nTraceFull(M, t.x, t.y, a, mb, maxRange, 8);
       const h = nPathHit(tr, tg.x, tg.y);
       if(h.d < 48) cand.push([h.d + h.bounces * 2.2, a, h.dist]);
     }
     cand.sort((p, q) => p[0] - q[0]);
     let best = null, bestScore = 1e9;
-    const topK = Math.min(2, cand.length);
+    const topK = Math.min(3, cand.length);
     for(let i = 0; i < topK; i++){
-      const estTof = cl(cand[i][2] / Math.max(95, m.bSpeed - m.bDecay * .4), 0, 1.25);
-      const clp = push(M, tg.x + tvx * estTof * .84, tg.y + tvy * estTof * .84, (tg.m ? tg.m.size : 14) * .65);
+      const estTof = cl(cand[i][2] / Math.max(95, m.bSpeed - m.bDecay * .4), 0, .85);
+      const clp = push(M, tg.x + tvx * estTof * .68, tg.y + tvy * estTof * .68, (tg.m ? tg.m.size : 14) * .65);
       const lx = clp[0], ly = clp[1];
       for(let k = -6; k <= 6; k++){
         const a = cand[i][1] + k * .013;
         const tr = nTraceFull(M, t.x, t.y, a, mb, maxRange, 6);
-        const h = nPathHit(tr, lx, ly);
+        const hLead = nPathHit(tr, lx, ly);
+        const useLead = hLead.d < hitR * .94;
+        const h = useLead ? hLead : nPathHit(tr, tg.x, tg.y);
         if(h.d < hitR * .94){
-          const sc = h.d + h.bounces * 3.6 + h.dist * .007;
+          const sc = h.d + h.bounces * 3.6 + h.dist * .007 + (useLead ? 0 : 2.5);
           if(sc < bestScore && nShotSafe(t, a, tg)){
             bestScore = sc;
-            best = {a, b:h.bounces, tof:h.dist / Math.max(90, m.bSpeed), kind:'bounce', px:lx, py:ly};
+            best = {a, b:h.bounces, tof:h.dist / Math.max(90, m.bSpeed), kind:'bounce', px:useLead ? lx : tg.x, py:useLead ? ly : tg.y};
           }
         }
       }
@@ -1871,7 +2179,7 @@ function nSim(t, c, HK, ev, en, aimAngle){
     }
 
     if(sd) sc -= 1.5;
-    if(g.lava[ci] && t.sh <= T_){ hit = T_; break; }
+    if(t.sh <= T_ && nLavaDanger(g, x, y, rad * .68)){ hit = T_; break; }
     for(const p of g.ports) if(Math.hypot(x - p.x, y - p.y) < 16) sc -= 5;
     if(t.sh > T_) continue;
     for(const h of HK[k]){
@@ -1903,7 +2211,7 @@ function nSim(t, c, HK, ev, en, aimAngle){
   for(const vn of g.vents){ const dv = Math.hypot(x - vn.x, y - vn.y); if(dv < vn.r + 36) sc -= (vn.r + 36 - dv) * 3.2; }
   for(const c_ of g.tnt){ const d = Math.hypot(x - c_.x, y - c_.y); if(d < 155) sc -= (155 - d) * .14; }
   let ed = 1e9; for(const o of en) ed = Math.min(ed, Math.hypot(x - o.x, y - o.y));
-  if(ed < 135) sc -= (135 - ed) * .08;
+  if(t.sh <= .3 && ed < 185) sc -= (185 - ed) * .32;
   if(t.cc && c[0] === t.cc[0] && c[1] === t.cc[1] && c[3] === t.cc[3] && g.t - t.ct < c[2] + .12) sc += 7;
   return {s:sc + 2.4 * Math.min(mc, 28) - (hit ? 1400 - 160 * hit : 0) - hs * 210, hit, mc, hs};
 }
@@ -1927,12 +2235,18 @@ function nPlan(t, aimAngle){
     const p = h.P[k];
     if(p && Math.abs(p[0] - t.x) < R && Math.abs(p[1] - t.y) < R){ HK[k].push(h); nh++; }
   }
+  const tc0 = cl(t.x / CS | 0, 0, g.M.cols - 1), tr0 = cl(t.y / CS | 0, 0, g.M.rows - 1);
+  let nearLava = 0;
+  for(let dr = -1; dr <= 1 && !nearLava; dr++) for(let dc = -1; dc <= 1; dc++){
+    const rr = tr0 + dr, cc_ = tc0 + dc;
+    if(rr >= 0 && cc_ >= 0 && rr < g.M.rows && cc_ < g.M.cols && g.lava[rr * g.M.cols + cc_]) { nearLava = 1; break; }
+  }
   const ns = g.lz.some(l => dseg(t.x, t.y, l.x1, l.y1, l.x2, l.y2) < 120)
     || g.vents.some(vn => Math.hypot(vn.x - t.x, vn.y - t.y) < 165)
     || g.turrets.some(tu => tu.alive && tu.team !== t.team && tu.mode === 'laser' && tu.laserState >= 1 && tu.beam && dseg(t.x, t.y, tu.x, tu.y, tu.beam[0], tu.beam[1]) < 110)
     || g.mines.some(n => Math.hypot(n.x - t.x, n.y - t.y) < 115)
     || ev.some(e => e.t < NE.H && Math.hypot(e.x - t.x, e.y - t.y) < e.R + 145)
-    || g.lava[cl(t.y / CS | 0, 0, g.M.rows - 1) * g.M.cols + cl(t.x / CS | 0, 0, g.M.cols - 1)];
+    || nearLava;
   if(!nh && !ns) return null;
   const stay = nSim(t, NC[0], HK, ev, en, aimAngle);
   if(!(stay.hit > 0 || stay.mc < 19 || stay.hs > .10)) return {danger:false};
@@ -2004,8 +2318,8 @@ function neonStep(t, dt){
     const d = Math.hypot(o.x - t.x, o.y - t.y);
     let sc = d;
     if(t.vis.includes(o.id)) sc *= .70;
-    if(o.isFac) sc *= nearThreatEn.length ? 1.15 : .55; // 无近敌威胁时高优端掉兵工厂
-    else if(o.isTur) sc *= nearThreatEn.length ? 1.25 : .68; // 无近敌威胁时主动拆炮塔
+    if(o.isFac) sc *= nearThreatEn.length ? 1.15 : .56; // 无近敌威胁时高优端掉兵工厂
+    else if(o.isTur) sc *= nearThreatEn.length ? 1.20 : (d < 360 ? .42 : .60); // 顺路/近距敌方炮塔先拔除，避免扛伤拆厂
     else {
       if(o.ammo <= 0) sc *= .64;
       if(o.sh > .3) sc *= 1.48;
@@ -2028,25 +2342,30 @@ function neonStep(t, dt){
   const armed = t.ammo > 0 || g.bl.some(b => b.o === t);
   const seeT = t.vis.includes(tgt.id);
   const sol = armed ? nSolve(t, tgt, bt, seeT) : null;
+  if(duel && sol && sol.kind === 'direct' && !tgt.isStruct && bt > 105 && bt < 430 && t.ammo >= 2){
+    const hasLiveShot = g.bl.some(b => b.o === t && b.b === 0 && b.age < .55);
+    if(hasLiveShot){
+      const lat = (tgt.vx || 0) * (-Math.sin(sol.a)) + (tgt.vy || 0) * Math.cos(sol.a);
+      if(Math.abs(lat) > 14){
+        const forkA = sol.a + Math.sign(lat) * .082;
+        if(nShotSafe(t, forkA, tgt) && pd(trace(M, t.x, t.y, forkA, 0, bt * .85), tgt.x, tgt.y) < tgt.m.size * 2.4){
+          sol.a = forkA;
+        }
+      }
+    }
+  }
   const ang0 = Math.atan2(tgt.y - t.y, tgt.x - t.x);
   const mg = armed ? (tgt.isStruct ? 2 : cMargin(t, tgt, sol ? sol.a : ang0, bt)) : -9;
   const tol = sol && sol.kind === 'bounce'
-    ? Math.max(.028, Math.atan2(tgt.m.size * .42, Math.max(bt, 60)))
+    ? Math.max(.036, Math.atan2(tgt.m.size * .48, Math.max(bt, 60)))
     : Math.max(.042, Math.atan2(tgt.m.size * .58, Math.max(bt, 40)) * .85);
   const rdy = t.ammo > (m.refill || duel ? 0 : 1) && !t.sd && (tgt.sh || 0) < .28 && g.t >= (t.nf || 0);
 
   // 精准无超调（Deadbeat）角速度控制器：严格遵守最大转向速率 |tr|<=1，单帧精准落角
   const turnTo = df => cl(df / Math.max(.02, 3 * dt), -1, 1);
 
-  // 智能开启武器技能（双/三需有开阔空间以防卡墙，绝不自杀）与埋雷
-  t.inv = t.inv.filter(k => k !== '散' || !push(M, t.x, t.y, m.size * 2.2)[4]);
-  if(!t.ov && bt > 105 && bt < 460 && (seeT || sol)){
-    const openSp = !push(M, t.x, t.y, m.size * 2.0)[4];
-    for(const wk of openSp ? ['三','双','散'] : ['双']){
-      const idx = t.inv.indexOf(wk);
-      if(idx >= 0){ useSk(t, idx); break; }
-    }
-  }
+  // 保持单管精准射界（不吃双/三/散避免窄巷卡枪并预留护盾栏位），择机埋雷
+  t.inv = t.inv.filter(k => k === '盾' || k === '疾' || k === '弹' || k === '雷');
   if(t.inv.includes('雷') && near.length && bt > 95 && bt < 240 && !seeT){
     useSk(t, t.inv.indexOf('雷'));
   }
@@ -2076,7 +2395,7 @@ function neonStep(t, dt){
   const eta = bt * 1.15 / (m.maxSpeed * .92) + .42;
   const rush = t.sh > .60 && armed && near.length <= 2 && (tgt.sh || 0) < .28 && eta < t.sh - .12;
 
-  if(!(g.t < t.pt_)){ t.pt_ = g.t + .035; t.pl = rush ? null : nPlan(t, aimHint); }
+  if(!(g.t < t.pt_)){ t.pt_ = g.t + .028; t.pl = rush ? null : nPlan(t, aimHint); }
   const pl = t.pl;
   // 火山喷口/激光炮塔主动提前撤离：只要处于预警喷口范围内，绝不贪枪原地站撸！
   let ventUrgent = null;
@@ -2100,18 +2419,33 @@ function neonStep(t, dt){
       drive(t, dt, bt > 125 && Math.abs(df) < .9 ? 1 : 0, turnTo(df));
       tryShoot(true); return;
     }
-    const c = cc(tgt), n = mpath(t, c[0], c[1], tgt.x, tgt.y);
-    nSteer(t, n[0], n[1], dt, 1); return;
+    const c = cc(tgt), r_ = nRoute(t, c[0], c[1], tgt.x, tgt.y);
+    nMoveTo(t, r_, dt, 1); return;
   }
 
-  // 面对真实致死弹幕 / 即将喷发的火山口：紧急规避 + 同步顺手反击
+  // 面对真实致死弹幕 / 即将喷发的火山口：紧急规避 + 选择代价最低安全邻格撤离！
   if(real){
     if(pl && pl.hit && t.sh <= 0 && t.inv.includes('盾')) useSk(t, t.inv.indexOf('盾'));
     if(!t.bo && t.inv.includes('疾')) useSk(t, t.inv.indexOf('疾'));
     if(ventUrgent && (!pl || !pl.danger || pl.hit > 0)){
-      const angAway = Math.atan2(t.y - ventUrgent.y, t.x - ventUrgent.x);
+      const {cost} = nTerrainCosts(g, t.team);
+      const sc = cl(t.x / CS | 0, 0, M.cols - 1), sr = cl(t.y / CS | 0, 0, M.rows - 1);
+      const candIds = [sr * M.cols + sc, ...nbs(M, sc, sr)];
+      let bestId = -1, bestS = 1e12;
+      for(const id of candIds){
+        if(g.lava[id]) continue;
+        const cx = (id % M.cols + .5) * CS, cy = ((id / M.cols | 0) + .5) * CS;
+        const dv = Math.hypot(cx - ventUrgent.x, cy - ventUrgent.y);
+        const s = cost[id] - dv * 1.6;
+        if(s < bestS){ bestS = s; bestId = id; }
+      }
       tryShoot(true);
-      nSteer(t, t.x + Math.cos(angAway) * 80, t.y + Math.sin(angAway) * 80, dt, 1);
+      if(bestId >= 0){
+        nSteer(t, (bestId % M.cols + .5) * CS, ((bestId / M.cols | 0) + .5) * CS, dt, 1);
+      } else {
+        const angAway = Math.atan2(t.y - ventUrgent.y, t.x - ventUrgent.x);
+        nSteer(t, t.x + Math.cos(angAway) * 80, t.y + Math.sin(angAway) * 80, dt, 1);
+      }
       return;
     }
     if(pl && pl.hit && sol && rdy && Math.abs(wr(sol.a - t.a)) < .55){
@@ -2129,16 +2463,17 @@ function neonStep(t, dt){
 
   // 2. 绝杀机会：隔墙无伤跳弹狙击 或 优势直瞄钳形压制！
   const bounceSnipe = sol && sol.kind === 'bounce' && !seeT && rdy;
-  const directStrike = sol && sol.kind === 'direct' && rdy && (mg > -.12 || duel || tgt.sd || tgt.isStruct || tgt.ammo <= 0);
+  const canSnapNow = sol && Math.abs(wr(sol.a - t.a)) < tol * 1.15 && g.t >= t.rt;
+  const ghostThreat = !!(pl && pl.danger);
+  const directStrike = sol && sol.kind === 'direct' && rdy && (
+    tgt.isStruct || tgt.sd || tgt.ammo <= 0 || canSnapNow
+    || (ghostThreat ? mg > .06 : (mg > -.12 || duel))
+  );
   if(bounceSnipe || directStrike){
     const df = wr(sol.a - t.a);
-    // 若敌方已先手瞄准我方且我还需大幅转身(>0.55rad)，优先用 MPC 避开幽灵弹道，不硬吃首枪
-    if(!bounceSnipe && pl && pl.danger && mg < -.18 && Math.abs(df) > .55){
-      if(!t.cc || pl.c[0] !== t.cc[0] || pl.c[1] !== t.cc[1] || pl.c[3] !== t.cc[3]){ t.cc = pl.c; t.ct = g.t; }
-      drive(t, dt, pl.c[0], pl.c[1]);
-      return;
-    }
-    const thr = bounceSnipe ? 0 : (bt > 250 && Math.abs(df) < .38 ? .65 : (bt < 120 && Math.abs(df) < .45 ? -.6 : 0));
+    const thr = bounceSnipe ? 0
+      : (!tgt.isStruct && bt < 175 && Math.abs(df) < .55 ? -.75
+      : (bt > 290 && Math.abs(df) < .35 ? .65 : 0));
     drive(t, dt, thr, turnTo(df));
     tryShoot();
     return;
@@ -2161,28 +2496,32 @@ function neonStep(t, dt){
     return;
   }
 
-  // 5. 道具争夺与资源控制（积极抢盾、抢强化，封锁对手资源）
+  // 5. 道具争夺与资源控制（积极抢盾、抢强化，封锁对手资源，跳过危区道具）
   if(!surr && t.inv.length < 3 && g.pk.length){
-    const prio = {'盾':3.8, '三':2.4, '双':2.2, '疾':2.0, '散':1.6, '弹':t.ammo <= 2 ? 2.8 : .8, '雷':1.0};
+    const {cost: pkCost} = nTerrainCosts(g, t.team);
+    const prio = {'盾':4.2, '疾':2.4, '弹':t.ammo <= 2 ? 2.8 : .5, '雷':.9};
     let bestPk = null, bestPkS = -1e9;
     for(const p of g.pk){
+      if(!prio[p.k]) continue;
+      const pkId = cl(p.y / CS | 0, 0, M.rows - 1) * M.cols + cl(p.x / CS | 0, 0, M.cols - 1);
+      if(t.sh <= 1.2 && pkCost[pkId] >= 200) continue;
       const dp = Math.hypot(p.x - t.x, p.y - t.y);
       if(dp > 560) continue;
-      const sc = (prio[p.k] || 1) * 190 - dp;
+      const sc = prio[p.k] * 190 - dp;
       if(sc > bestPkS){ bestPkS = sc; bestPk = p; }
     }
     if(bestPk && bestPkS > -60){
-      const n = mpath(t, cl(bestPk.x / CS | 0, 0, M.cols - 1), cl(bestPk.y / CS | 0, 0, M.rows - 1), bestPk.x, bestPk.y);
+      const r_ = nRoute(t, cl(bestPk.x / CS | 0, 0, M.cols - 1), cl(bestPk.y / CS | 0, 0, M.rows - 1), bestPk.x, bestPk.y);
       if(!t.bo && bestPk.k === '盾' && t.inv.includes('疾')) useSk(t, t.inv.indexOf('疾'));
-      nSteer(t, n[0], n[1], dt, 1);
+      nMoveTo(t, r_, dt, 1);
       return;
     }
   }
 
-  // 若目标是敌方兵工厂或炮塔且暂无清晰射界，直接沿最短安全路径主动抵近拆除！
+  // 若目标是敌方兵工厂或炮塔且暂无清晰射界，直接沿加权安全路径主动抵近拆除！
   if(tgt.isStruct && !sol){
-    const tc = cc(tgt), n = mpath(t, tc[0], tc[1], tgt.x, tgt.y);
-    nSteer(t, n[0], n[1], dt, 1);
+    const tc = cc(tgt), r_ = nRoute(t, tc[0], tc[1], tgt.x, tgt.y);
+    nMoveTo(t, r_, dt, 1);
     return;
   }
 
@@ -2195,10 +2534,11 @@ function neonStep(t, dt){
     if(g.t - t.bm > 3.5 && armed) mode = 'attack';
   } else t.bm = null;
 
-  if((mode === 'attack' || mode === 'flank') && !sol && bt > 185){
-    const tc = cc(tgt), n = mpath(t, tc[0], tc[1], tgt.x, tgt.y);
-    if(!t.bo && t.inv.includes('疾') && bt > 250) useSk(t, t.inv.indexOf('疾'));
-    nSteer(t, n[0], n[1], dt, 1);
+  if((mode === 'attack' || mode === 'flank') && !sol && bt > 220){
+    const tc = cc(tgt), r_ = nRoute(t, tc[0], tc[1], tgt.x, tgt.y);
+    if(!t.bo && t.inv.includes('疾') && bt > 250 && !r_.gateWait) useSk(t, t.inv.indexOf('疾'));
+    nMoveTo(t, r_, dt, 1);
+    if(r_.gateWait && seeT) tryShoot();
     return;
   }
 
@@ -2211,6 +2551,17 @@ function neonStep(t, dt){
   if(!mc){ drive(t, dt, 0, 0); return; }
   const fin = [mc.id % M.cols, mc.id / M.cols | 0], c = cc(t);
   if(c[0] === fin[0] && c[1] === fin[1]){
+    if(t._campCell !== mc.id || seeT || sol){
+      t._campCell = mc.id; t._campSince = g.t;
+    } else if(mode === 'attack' && duel && g.t - t._campSince > 2.2){
+      if(bt > 210){
+        const tc = cc(tgt), r_ = nRoute(t, tc[0], tc[1], tgt.x, tgt.y);
+        nMoveTo(t, r_, dt, 1);
+        if(r_.gateWait && seeT) tryShoot();
+        return;
+      }
+      t.mgt = 0; t.mg = null; t._campSince = g.t;
+    }
     let a = sol ? sol.a : ang0;
     if(!seeT && !sol){
       if(g.t > (t.lt || 0)){
@@ -2225,9 +2576,11 @@ function neonStep(t, dt){
     tryShoot();
     return;
   }
+  t._campCell = -1; t._campSince = g.t;
   const dest = mc.via ? [mc.via.x, mc.via.y] : [(fin[0] + .5) * CS, (fin[1] + .5) * CS];
-  const n = mpath(t, cl(dest[0] / CS | 0, 0, M.cols - 1), cl(dest[1] / CS | 0, 0, M.rows - 1), dest[0], dest[1]);
-  nSteer(t, n[0], n[1], dt, 1);
+  const r_ = nRoute(t, cl(dest[0] / CS | 0, 0, M.cols - 1), cl(dest[1] / CS | 0, 0, M.rows - 1), dest[0], dest[1]);
+  nMoveTo(t, r_, dt, 1);
+  if(r_.gateWait && seeT) tryShoot();
 }
 
 /* ---------- 相机与主循环 ---------- */
@@ -2351,7 +2704,8 @@ function update(dt){
         const isFriendly = f.team === P.team;
         const nt = mkTankObj(g.nextId++, clp[0], clp[1], ang, m, isFriendly ? '#16a34a' : f.col, f.ai, 0, f.team, isFriendly ? `友援(${aiTitle(f.ai)})` : `${aiTitle(f.ai)}·援`);
         nt.fromFac = f.id;
-        nt.sh = .8;
+        nt.sh = 0;
+        nt.rt = g.t + 1.0; // 出厂短预热，绝不贴脸秒杀指挥官
         g.ts.push(nt);
         g.fx.push({x:f.x, y:f.y, r:30, t:g.t, c:nt.col});
       }
@@ -3309,29 +3663,42 @@ function initGame(headless = false){
     for(let k = 0; k < Math.min(3, stSh); k++) ts[0].inv.push('盾');
   }
 
-  // 放置兵工厂（支持敌方兵工厂 + 本方兵工厂！）
+  // 放置兵工厂（使用真实步行 BFS 距离：敌方兵工厂放在中距 4~8 步可达区，绝不扔到天边角落！）
   const factories = [];
+  const pDist = new Int16Array(M.cols * M.rows).fill(-1);
+  {
+    const s0 = pts[0][1] * M.cols + pts[0][0], pq = [s0]; pDist[s0] = 0;
+    for(let i = 0; i < pq.length; i++){
+      const u = pq[i];
+      for(const v of nbs(M, u % M.cols, u / M.cols | 0)) if(pDist[v] < 0 && !TR.lava[v]){ pDist[v] = pDist[u] + 1; pq.push(v); }
+    }
+  }
   const facSpecs = Q.facList && Q.facList.length ? [...Q.facList] : [
-    ...Array.from({length:Q.facCount || 0}, () => ({team:pTeam === 2 ? 1 : 2, hp:5, interval:13, cap:2, model:'标准', ai:4})),
-    ...Array.from({length:Q.allyFacCount || 0}, () => ({team:pTeam, hp:6, interval:13, cap:2, model:'标准', ai:6}))
+    ...Array.from({length:Q.facCount || 0}, () => ({team:pTeam === 2 ? 1 : 2, hp:4, interval:19, cap:1, model:'标准', ai:4})),
+    ...Array.from({length:Q.allyFacCount || 0}, () => ({team:pTeam, hp:5, interval:16, cap:2, model:'标准', ai:6}))
   ];
+  const targetEnD = cl(Math.round((M.cols + M.rows) * .26), 4, 8);
   for(let fi = 0; fi < facSpecs.length; fi++){
     const fs_ = facSpecs[fi];
     const isAllyF = fs_.team === pTeam;
-    const cands = pool2.filter(id => !used.has(id) && Math.hypot(id % M.cols - pts[0][0], (id / M.cols | 0) - pts[0][1]) >= (isAllyF ? 1.5 : 3.5));
-    const pickPool = cands.length ? cands : pool3.filter(id => !used.has(id));
+    const minD = isAllyF ? 1 : 3;
+    const cands = pool2.filter(id => !used.has(id) && pDist[id] >= minD && (isAllyF || !hasDirectLos([id % M.cols, id / M.cols | 0], pts[0])));
+    const pickPool = cands.length ? cands : pool3.filter(id => !used.has(id) && pDist[id] >= 2);
     if(!pickPool.length) break;
     pickPool.sort((a, b) => {
-      const da = Math.hypot(a % M.cols - pts[0][0], (a / M.cols | 0) - pts[0][1]);
-      const db = Math.hypot(b % M.cols - pts[0][0], (b / M.cols | 0) - pts[0][1]);
-      return isAllyF ? (da - db) : (db - da);
+      if(isAllyF) return pDist[a] - pDist[b];
+      // 优先选择步行距离接近 targetEnD (4~8格) 且彼此分散的中距战术点
+      const sa = Math.abs(pDist[a] - (targetEnD + fi * 2));
+      const sb = Math.abs(pDist[b] - (targetEnD + fi * 2));
+      return sa - sb;
     });
-    const id = pickPool[Math.min(pickPool.length - 1, (rd() * Math.min(6, pickPool.length)) | 0)];
+    const id = pickPool[Math.min(pickPool.length - 1, (rd() * Math.min(5, pickPool.length)) | 0)];
     used.add(id);
     const fx = (id % M.cols + .5) * CS, fy = ((id / M.cols | 0) + .5) * CS;
+    const iv = fs_.interval || 19;
     factories.push({
-      id:fi, x:fx, y:fy, r:20, team:fs_.team || 2, hp:fs_.hp || 5, maxHp:fs_.hp || 5,
-      interval:fs_.interval || 13, timer:(fs_.interval || 13) * .55, cap:fs_.cap || 2,
+      id:fi, x:fx, y:fy, r:20, team:fs_.team || 2, hp:fs_.hp || 4, maxHp:fs_.hp || 4,
+      interval:iv, timer:iv * .85, cap:fs_.cap || 1,
       model:fs_.model || '__w2', ai:fs_.ai || 4, alive:1, col:isAllyF ? '#16a34a' : EN_COL[(fs_.team || 2) % EN_COL.length]
     });
   }
@@ -3955,13 +4322,22 @@ function vt(k, v){
 
 function buildCampaignQ(i){
   const L = LV[i];
+  const act = i / 10 | 0;
+  // 统一校准战役兵工厂血量与产兵节奏，避免兵工厂过肉、刷怪过快导致挫败感
+  const facList = (L.facList || []).map(f => {
+    if(f.team === 1) return {...f};
+    const hp = cl(Math.round((f.hp || 5) * .62), 3, act < 3 ? 3 : act < 6 ? 4 : act < 8 ? 5 : 6);
+    const interval = Math.max(f.interval || 16, act < 3 ? 23 : act < 6 ? 21 : 19);
+    const cap = act < 6 ? 1 : Math.min(f.cap || 2, 2);
+    return {...f, hp, interval, cap};
+  });
   return {
     n:L.en.length,
     ais:L.en.map(e => ({lv:e[0], m:e[1], team:e[2] || 2})),
     pm:'__cp', size:L.size, md:L.md, type:L.type, mb:L.mb, mode:'player',
     teams:12, playerTeam:0, biome:L.biome || 'classic', tr:L.tr || {}, seed:L.seed,
     obj:L.obj || 'elim', holdT:L.holdT || 4, surviveT:L.surviveT || 40,
-    facList:L.facList || [], turList:L.turList || []
+    facList, turList:L.turList || []
   };
 }
 function launchLv(i){
